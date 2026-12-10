@@ -1,12 +1,14 @@
-"""Bug-hunt reproductions. The first test fails on main; the second guards the fix."""
+"""Bug-hunt reproductions. Tests named for a bug fail on main; the guard passes."""
 
 from __future__ import annotations
 
 from urllib.parse import parse_qs, urlsplit
 
-from tests.fixtures import page
-from tests.http_server import Reply, Server
-from tests.test_http import MODES, collect, session
+import pytest
+
+from tests.fixtures import ORG, REVIEW, page, review
+from tests.http_server import Reply, Request, Server
+from tests.test_http import MODES, Clock, call, collect, session
 
 
 def query(path: str) -> dict[str, list[str]]:
@@ -38,3 +40,27 @@ async def test_iter_reviews_keeps_an_explicit_include_filters(mode: str) -> None
         async with session(mode, server.url) as client:
             await collect(client, filters={"include_filters": True})
         assert query(server.requests[0].path).get("include_filters") == ["true"]
+
+
+class ServerRestart(Exception):
+    """Ends the request without a response, as a restarting server or reset proxy does."""
+
+
+@MODES
+async def test_wait_for_review_survives_one_dropped_connection(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+
+    def respond(request: Request, index: int) -> Reply:
+        if index == 0:
+            raise ServerRestart
+        return Reply(body=review())
+
+    with Server(respond) as server:
+        async with session(mode, server.url) as client:
+            result = await call(client, "wait_for_review", ORG, REVIEW, timeout=60)
+        # A one-off network failure with 60 s of budget left should not end the wait.
+        assert result.status == "COMPLETED"
+        assert len(server.requests) == 2
+    assert clock.delays and sum(clock.delays) < 60
